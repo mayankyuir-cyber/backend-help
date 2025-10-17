@@ -1,0 +1,29 @@
+{
+  "compilerOptions": {
+    /* Language & Environment */
+    "target": "ES2022",
+    "lib": ["ES2022"],
+
+    /* Module System for Node (ESM-compatible) */
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+
+    /* Useful Flags */
+    "resolveJsonModule": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+
+    /* Output & Project Behavior */
+    "outDir": "dist",
+    "noEmit": false,
+
+    /* Node types for backend runtime */
+    "types": ["node"]
+  },
+  "include": ["src", "drizzle.config.ts"],
+  "exclude": ["node_modules", "dist"]
+}
