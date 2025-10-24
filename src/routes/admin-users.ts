@@ -442,10 +442,18 @@ adminUsersRoute.post('/:id/resend-invite', async (c) => {
   const actor = getUser(c)
   if (!actor?.id) return c.json({ error: 'Unauthorized' }, 401)
 
-  const u = await db.query.users.findFirst({
-    columns: { id: true, name: true, email: true, role: true, isActive: true },
-    where: (t, { eq }) => eq(t.id, id),
-  })
+  const [u] = await db
+    .select({
+      id: users.id,
+      name: users.name,
+      email: users.email,
+      role: users.role,
+      isActive: users.isActive,
+    })
+    .from(users)
+    .where(eq(users.id, id))
+    .limit(1)
+
   if (!u) return c.json({ error: 'User not found' }, 404)
 
   const temp = randomPassword5()
