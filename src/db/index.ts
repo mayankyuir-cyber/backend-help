@@ -1,4 +1,5 @@
 // src/db/index.ts
+import 'dotenv/config'                           // 👈 load .env early
 import { drizzle } from 'drizzle-orm/neon-http'     // use your actual adapter
 import { neon } from '@neondatabase/serverless'
 import * as schema from './schema.js'

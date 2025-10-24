@@ -6,7 +6,7 @@ import { ticketCategories } from '../db/schema.ticketCategories.js'
 import { tickets } from '../db/schema.tickets.js'
 import { createTicketCategorySchema, updateTicketCategorySchema } from '../validators/ticket-category.js'
 import { requireAuth, requireRole } from '../middleware/auth.js'
-import { eq, sql } from 'drizzle-orm'
+import { asc, eq, sql } from 'drizzle-orm'
 
 const r = new Hono()
 
@@ -14,51 +14,31 @@ const r = new Hono()
 // PUBLIC: List all categories with ticket counts (for New Ticket page, admin UI)
 // -----------------------------------------------------------------------------
 r.get('/', async (c) => {
-  const rows = await db.execute<{
-    id: number
-    name: string
-    // slug removed
-    description: string | null
-    // icon removed
-    order: number | null
-    defaultPriority: 'low' | 'medium' | 'high' | 'urgent' | null
-    slaResponseTime: number | null
-    slaResolutionTime: number | null
-    ticketCount: string | null
-  }>(sql`
-    SELECT
-      tc.id,
-      tc.name,
-      -- tc.slug, -- removed
-      tc.description,
-      -- tc.icon, -- removed
-      tc."order",
-      tc.default_priority     AS "defaultPriority",
-      tc.sla_response_time    AS "slaResponseTime",
-      tc.sla_resolution_time  AS "slaResolutionTime",
-      COALESCE(COUNT(t.id), 0)::text AS "ticketCount"
-    FROM ticket_categories tc
-    LEFT JOIN tickets t ON t.category_id = tc.id
-    GROUP BY
-      tc.id, tc.name, tc.description, tc."order",
-      tc.default_priority, tc.sla_response_time, tc.sla_resolution_time
-    ORDER BY COALESCE(tc."order", 9999), tc.name
-  `)
+  const rows = await db
+    .select({
+      id: ticketCategories.id,
+      name: ticketCategories.name,
+      description: ticketCategories.description,
+      defaultPriority: ticketCategories.defaultPriority,
+      slaResponseTime: ticketCategories.slaResponseTime,
+      slaResolutionTime: ticketCategories.slaResolutionTime,
+      // ensure number type on the way out
+      ticketCount: sql<number>`COALESCE(COUNT(${tickets.id}), 0)`,
+    })
+    .from(ticketCategories)
+    .leftJoin(tickets, eq(tickets.categoryId, ticketCategories.id))
+    .groupBy(
+      ticketCategories.id,
+      ticketCategories.name,
+      ticketCategories.description,
+      ticketCategories.defaultPriority,
+      ticketCategories.slaResponseTime,
+      ticketCategories.slaResolutionTime,
+    )
+    // No "order" column — sort by name
+    .orderBy(asc(ticketCategories.name))
 
-  const items = rows.rows.map((r) => ({
-    id: r.id,
-    name: r.name,
-    // slug: r.slug, // removed
-    description: r.description,
-    // icon: r.icon, // removed
-    order: r.order,
-    defaultPriority: r.defaultPriority,
-    slaResponseTime: r.slaResponseTime,
-    slaResolutionTime: r.slaResolutionTime,
-    ticketCount: Number(r.ticketCount ?? 0),
-  }))
-
-  return c.json({ items })
+  return c.json({ items: rows })
 })
 
 // -----------------------------------------------------------------------------
@@ -144,14 +124,13 @@ r.delete(
     if (Number.isNaN(id)) return c.json({ error: 'Invalid id' }, 400)
 
     // Block deletion if any tickets use this category
-    const countResult = await db
-      .select({ cnt: sql<number>`count(*)`.as('cnt') })
+    const [countRow] = await db
+      .select({ cnt: sql<number>`COUNT(*)` })
       .from(tickets)
       .where(eq(tickets.categoryId, id))
 
-    const cnt = (countResult[0] as any)?.cnt ?? 0
-
-    if (Number(cnt) > 0) {
+    const cnt = Number(countRow?.cnt ?? 0)
+    if (cnt > 0) {
       return c.json(
         { error: 'Category has tickets and cannot be deleted. Reassign or remove tickets first.' },
         409

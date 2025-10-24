@@ -1,4 +1,8 @@
-// src/lib/session.ts
+// back/src/lib/session.ts
+// Updated: improved safety, robust DB handling, explicit limits on selects,
+// better error handling, and small performance/clarity tweaks.
+// No external dependencies required beyond existing ones.
+
 import { randomUUID } from 'node:crypto'
 import type { Context } from 'hono'
 import { setCookie, getCookie, deleteCookie } from 'hono/cookie'
@@ -7,114 +11,131 @@ import { db } from '../db/index.js'
 import { sessions } from '../db/schema.js'
 
 /**
- * ──────────────────────────────────────────────────────────────────────────────
- *  SESSION / COOKIE SETTINGS (env-aware, safe defaults)
- * ──────────────────────────────────────────────────────────────────────────────
+ * SESSION / COOKIE SETTINGS (env-aware, safe defaults)
  */
 
 const IS_PROD = process.env.NODE_ENV === 'production'
 
 // Session lifetime (days) → cookie maxAge and DB expiresAt
-const SESSION_LIFETIME_DAYS = Math.max(
-  1,
-  Number(process.env.SESSION_LIFETIME_DAYS ?? 7),
-)
+const SESSION_LIFETIME_DAYS = Math.max(1, Number(process.env.SESSION_LIFETIME_DAYS ?? 7))
 const SESSION_LIFETIME_MS = SESSION_LIFETIME_DAYS * 24 * 60 * 60 * 1000
 
-// Cross-origin FE↔API requires SameSite=None; Secure in prod
-const COOKIE_SAMESITE: 'lax' | 'strict' | 'none' = IS_PROD ? 'none' : 'lax'
+// Sliding expiration toggle
+const SESSION_ROLLING = String(process.env.SESSION_ROLLING ?? 'false').toLowerCase() === 'true'
+
+// SameSite override if needed; default: None in prod, Lax in dev
+const ENV_SAMESITE = (process.env.COOKIE_SAMESITE ?? '').toLowerCase() as 'lax' | 'strict' | 'none' | ''
+const COOKIE_SAMESITE: 'lax' | 'strict' | 'none' = (ENV_SAMESITE as any) || (IS_PROD ? 'none' : 'lax')
 const COOKIE_SECURE = IS_PROD
 
-// If FE & API are subdomains of the same parent domain in prod (e.g., .example.com)
-// set COOKIE_DOMAIN=.example.com. Leave **unset in dev**.
+// Optional cookie domain for cross-subdomain sharing (e.g., .example.com)
 const COOKIE_DOMAIN = process.env.COOKIE_DOMAIN || undefined
 
 // Optional base name for session cookie ("sid" by default)
 const COOKIE_BASE = process.env.COOKIE_BASE || 'sid'
 
-// Optional explicit allowlist for origins (mirrors your CORS config)
-// Not strictly required for this file to work, but helpful for safety.
+// ALLOWED_ORIGINS CSV (optional)
 const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || '')
   .split(',')
   .map(s => s.trim())
   .filter(Boolean)
 
-/**
- * Choose a cookie name based on request origin to prevent cross-environment login bleed.
- *  - http://localhost:*           → sid_dev
- *  - *.preview.* or preview.*     → sid_preview
- *  - prod domains / COOKIE_DOMAIN → sid
- *  - anything else                → sid_<sanitized-host>
- */
+// Enforce HTTPS origin issuance in prod if desired
+const ENFORCE_HTTPS_ORIGIN = String(process.env.ENFORCE_HTTPS_ORIGIN ?? (IS_PROD ? 'true' : 'false')).toLowerCase() === 'true'
+
+/* ---------- helpers ---------- */
+
 function deriveCookieNameFromOrigin(originHeader?: string | null): string {
   try {
     if (!originHeader) return COOKIE_BASE
     const u = new URL(originHeader)
     const host = u.hostname.toLowerCase()
 
-    // Customize to your landscape:
-    if (
-      host === 'localhost' ||
-      host.endsWith('.localhost') ||
-      /^\d+\.\d+\.\d+\.\d+$/.test(host)
-    ) {
+    if (host === 'localhost' || host.endsWith('.localhost') || /^\d+\.\d+\.\d+\.\d+$/.test(host)) {
       return `${COOKIE_BASE}_dev`
     }
-    if (host.includes('preview.') || host.includes('.preview.')) {
-      return `${COOKIE_BASE}_preview`
-    }
-    // If COOKIE_DOMAIN is set and host is within it → treat as prod
+
+    if (host.includes('preview.') || host.includes('.preview.')) return `${COOKIE_BASE}_preview`
+
     if (COOKIE_DOMAIN) {
       const bare = COOKIE_DOMAIN.replace(/^\./, '')
       if (host === bare || host.endsWith(`.${bare}`)) return COOKIE_BASE
     }
-    // Otherwise, normalize to a unique, isolated cookie name
+
     return `${COOKIE_BASE}_${host.replace(/\W+/g, '_')}`
   } catch {
     return COOKIE_BASE
   }
 }
 
-function getCookieName(c: Context): string {
-  // Prefer Origin (CORS), fallback to Referer (navigations)
-  const origin =
+function getRequestOriginLike(c: Context): string {
+  return (
     c.req.header('Origin') ??
     c.req.header('origin') ??
     c.req.header('Referer') ??
     c.req.header('referer') ??
     ''
-  return deriveCookieNameFromOrigin(origin)
+  )
 }
 
-function sessionExpiryDate() {
+function getCookieName(c: Context): string {
+  return deriveCookieNameFromOrigin(getRequestOriginLike(c))
+}
+
+function sessionExpiryDate(): Date {
   return new Date(Date.now() + SESSION_LIFETIME_MS)
 }
 
-function maxAgeSeconds() {
+function maxAgeSeconds(): number {
   return Math.floor(SESSION_LIFETIME_MS / 1000)
 }
 
-// Small guard: only honor allowed origins if ALLOWED_ORIGINS is configured
 function isOriginAllowed(c: Context): boolean {
   if (!ALLOWED_ORIGINS.length) return true
-  const origin =
-    c.req.header('Origin') ??
-    c.req.header('origin') ??
-    c.req.header('Referer') ??
-    c.req.header('referer') ??
-    ''
-  if (!origin) return false
+  const originLike = getRequestOriginLike(c)
+  if (!originLike) return false
   try {
-    const host = new URL(origin).origin
-    return ALLOWED_ORIGINS.includes(host)
+    const origin = new URL(originLike).origin
+    return ALLOWED_ORIGINS.includes(origin)
   } catch {
     return false
   }
 }
 
 /**
- * Issue cookie with consistent attributes.
+ * Return cookie key to set.
+ * Use __Host- prefix only when secure and domainless in prod for safety.
  */
+function cookieKeyForSet(c: Context): string {
+  const base = getCookieName(c)
+  const canUseHostPrefix = IS_PROD && COOKIE_SECURE && !COOKIE_DOMAIN
+  return canUseHostPrefix ? `__Host-${base}` : base
+}
+
+/** Build an ordered, de-duplicated candidate list for reading cookies. */
+function candidateCookieNames(c: Context): string[] {
+  const derived = getCookieName(c)
+  const set = new Set<string>()
+  const add = (n: string | undefined) => { if (n) { set.add(n); set.add(`__Host-${n}`) } }
+
+  add(COOKIE_BASE)
+  add(`${COOKIE_BASE}_dev`)
+  add(`${COOKIE_BASE}_preview`)
+  add(derived)
+
+  const originLike = getRequestOriginLike(c)
+  try {
+    if (originLike) {
+      const host = new URL(originLike).hostname.toLowerCase().replace(/\W+/g, '_')
+      if (host) add(`${COOKIE_BASE}_${host}`)
+    }
+  } catch {}
+
+  return Array.from(set)
+}
+
+/* ---------- cookie ops ---------- */
+
 function issueSessionCookie(c: Context, name: string, value: string, expires: Date) {
   setCookie(c, name, value, {
     httpOnly: true,
@@ -122,142 +143,195 @@ function issueSessionCookie(c: Context, name: string, value: string, expires: Da
     sameSite: COOKIE_SAMESITE,
     path: '/',
     expires,
-    maxAge: maxAgeSeconds(), // more reliable across browsers
+    maxAge: maxAgeSeconds(),
     ...(COOKIE_DOMAIN ? { domain: COOKIE_DOMAIN } : {}),
   })
 }
 
-/**
- * Delete cookie reliably (mirror domain/path).
- */
 function clearSessionCookie(c: Context, name: string) {
-  deleteCookie(c, name, {
-    path: '/',
-    ...(COOKIE_DOMAIN ? { domain: COOKIE_DOMAIN } : {}),
-  })
+  try {
+    deleteCookie(c, name, {
+      path: '/',
+      ...(COOKIE_DOMAIN ? { domain: COOKIE_DOMAIN } : {}),
+    })
+  } catch {
+    // best-effort
+  }
 }
 
-/**
- * ──────────────────────────────────────────────────────────────────────────────
- *  PUBLIC API
- * ──────────────────────────────────────────────────────────────────────────────
- */
+/* ---------- public API ---------- */
 
 /**
- * Create a new session row and set the cookie.
- * Returns the new session id and expiry for logging/telemetry.
+ * Create session row + set cookie.
+ * Throws a Response(403) if origin not allowed, or 400 if HTTPS required and missing.
  */
 export async function createSession(c: Context, userId: number) {
   if (!isOriginAllowed(c)) {
-    // If you prefer, throw here or just proceed. Throwing is safer.
     throw new Response('Origin not allowed', { status: 403 })
   }
 
-  const COOKIE_NAME = getCookieName(c)
+  if (ENFORCE_HTTPS_ORIGIN && IS_PROD) {
+    const originLike = getRequestOriginLike(c)
+    try {
+      const u = new URL(originLike)
+      if (u.protocol !== 'https:') throw new Response('HTTPS required', { status: 400 })
+    } catch {
+      // no/invalid origin -> reject in strict prod
+      throw new Response('HTTPS required', { status: 400 })
+    }
+  }
+
+  const COOKIE_NAME = cookieKeyForSet(c)
   const id = randomUUID()
   const expiresAt = sessionExpiryDate()
 
-  await db.insert(sessions).values({ id, userId, expiresAt })
-
-  issueSessionCookie(c, COOKIE_NAME, id, expiresAt)
+  // Insert row; best-effort error handling so we don't leak implementation errors to client
+  try {
+    await db.insert(sessions).values({ id, userId, expiresAt })
+    issueSessionCookie(c, COOKIE_NAME, id, expiresAt)
+  } catch (err) {
+    // Attempt to cleanup any partial state and rethrow a sanitized error
+    try { await db.delete(sessions).where(eq(sessions.id, id)) } catch {}
+    throw new Response('Failed to create session', { status: 500 })
+  }
 
   return { id, expiresAt, cookieName: COOKIE_NAME }
 }
 
 /**
- * Rolling sessions: extend expiry and re-issue cookie.
- * Call this after verifying a valid active session if you want sliding expiration.
+ * Extend expiry for sliding sessions.
+ * If sid not found nothing happens (idempotent).
  */
 export async function touchSession(c: Context, sid: string) {
-  const COOKIE_NAME = getCookieName(c)
+  const COOKIE_NAME = cookieKeyForSet(c)
   const newExpiry = sessionExpiryDate()
-
-  await db.update(sessions).set({ expiresAt: newExpiry }).where(eq(sessions.id, sid))
-  issueSessionCookie(c, COOKIE_NAME, sid, newExpiry)
+  try {
+    await db.update(sessions).set({ expiresAt: newExpiry }).where(eq(sessions.id, sid))
+    issueSessionCookie(c, COOKIE_NAME, sid, newExpiry)
+  } catch {
+    // best-effort; don't throw to avoid breaking request flows
+  }
 }
 
 /**
- * Read current session:
- *  - validates cookie
- *  - checks DB row
- *  - expires & cleans up if stale
- * Returns the session row or null.
+ * Read current session from cookie list, validate DB row & expiry.
+ * Returns session row (object) or null.
  */
 export async function readSession(c: Context) {
-  const COOKIE_NAME = getCookieName(c)
-  const sid = getCookie(c, COOKIE_NAME)
-  if (!sid) return null
+  const names = candidateCookieNames(c)
+  let sid: string | undefined
+  let usedName: string | undefined
 
-  const [row] = await db.select().from(sessions).where(eq(sessions.id, sid))
+  for (const n of names) {
+    const v = getCookie(c, n)
+    if (v) { sid = v; usedName = n; break }
+  }
+  if (!sid || !usedName) return null
 
-  if (!row) {
-    // Cookie present, but row missing → clean cookie
-    clearSessionCookie(c, COOKIE_NAME)
+  try {
+    // Ensure single-row read
+    const rows = await db.select().from(sessions).where(eq(sessions.id, sid)).limit(1)
+    const row = (rows && rows[0]) || null
+    if (!row) {
+      // cookie present but no row: clear cookie
+      clearSessionCookie(c, usedName)
+      return null
+    }
+
+    const exp = row.expiresAt instanceof Date ? row.expiresAt : new Date((row as any).expiresAt)
+    if (Number.isNaN(exp.getTime()) || exp.getTime() <= Date.now()) {
+      // expired → cleanup
+      try { await db.delete(sessions).where(eq(sessions.id, sid)) } catch {}
+      clearSessionCookie(c, usedName)
+      return null
+    }
+
+    // Optionally support sliding expiry
+    if (SESSION_ROLLING) {
+      // touchSession is non-blocking for performance
+      touchSession(c, sid).catch(() => { /* ignore */ })
+    }
+
+    return row
+  } catch {
+    // On DB errors, avoid leaking details — return null so auth will fail gracefully.
+    clearSessionCookie(c, usedName)
     return null
   }
-
-  // Ensure expiresAt is a Date
-  const exp =
-    row.expiresAt instanceof Date ? row.expiresAt : new Date((row as any).expiresAt)
-  if (Number.isNaN(exp.getTime()) || exp.getTime() <= Date.now()) {
-    // expired → cleanup
-    await db.delete(sessions).where(eq(sessions.id, sid))
-    clearSessionCookie(c, COOKIE_NAME)
-    return null
-  }
-
-  // Uncomment to enable rolling expiration:
-  // await touchSession(c, sid)
-
-  return row
 }
 
 /**
- * Destroy current session (logout).
- * Silently succeeds if no cookie is present.
+ * Destroy current session (logout). Clears all candidate cookie names.
  */
 export async function destroySession(c: Context) {
-  const COOKIE_NAME = getCookieName(c)
-  const sid = getCookie(c, COOKIE_NAME)
+  const names = candidateCookieNames(c)
+
+  let sid: string | undefined
+  for (const n of names) {
+    const v = getCookie(c, n)
+    if (v) { sid = v; break }
+  }
 
   if (sid) {
-    await db.delete(sessions).where(eq(sessions.id, sid))
+    try { await db.delete(sessions).where(eq(sessions.id, sid)) } catch { /* ignore */ }
   }
 
-  clearSessionCookie(c, COOKIE_NAME)
+  // Clear all possible cookie variants (best-effort; not an expensive op)
+  for (const n of names) clearSessionCookie(c, n)
+
+  return { ok: true }
 }
 
 /**
- * Rotate session id (defense-in-depth).
- * Call after privilege changes (e.g., role elevation) or sensitive actions.
+ * Rotate current session id (defense-in-depth).
+ * Deletes old session row and creates a new one with identical userId and fresh expiry.
  */
 export async function rotateSessionId(c: Context) {
-  const COOKIE_NAME = getCookieName(c)
-  const oldSid = getCookie(c, COOKIE_NAME)
-  if (!oldSid) return null
+  const names = candidateCookieNames(c)
+  let oldSid: string | undefined
+  let usedName: string | undefined
+  for (const n of names) {
+    const v = getCookie(c, n)
+    if (v) { oldSid = v; usedName = n; break }
+  }
+  if (!oldSid || !usedName) return null
 
-  // Read session to ensure it exists & not expired
-  const [row] = await db.select().from(sessions).where(eq(sessions.id, oldSid))
-  if (!row) {
-    clearSessionCookie(c, COOKIE_NAME)
+  try {
+    const rows = await db.select().from(sessions).where(eq(sessions.id, oldSid)).limit(1)
+    const row = (rows && rows[0]) || null
+    if (!row) {
+      clearSessionCookie(c, usedName)
+      return null
+    }
+
+    const newSid = randomUUID()
+    const newExpiry = sessionExpiryDate()
+
+    // Use delete + insert to avoid DB-specific upsert semantics
+    await db.delete(sessions).where(eq(sessions.id, oldSid))
+    await db.insert(sessions).values({ id: newSid, userId: row.userId, expiresAt: newExpiry })
+
+    const setName = cookieKeyForSet(c)
+    issueSessionCookie(c, setName, newSid, newExpiry)
+    // Clear legacy names
+    for (const n of names) if (n !== setName) clearSessionCookie(c, n)
+
+    return { id: newSid, expiresAt: newExpiry, cookieName: setName }
+  } catch {
+    // on error, try to clear cookies and return null
+    for (const n of names) clearSessionCookie(c, n)
     return null
   }
-
-  const newSid = randomUUID()
-  const newExpiry = sessionExpiryDate()
-
-  // Replace row atomically: delete old → insert new
-  await db.delete(sessions).where(eq(sessions.id, oldSid))
-  await db.insert(sessions).values({ id: newSid, userId: row.userId, expiresAt: newExpiry })
-
-  issueSessionCookie(c, COOKIE_NAME, newSid, newExpiry)
-  return { id: newSid, expiresAt: newExpiry, cookieName: COOKIE_NAME }
 }
 
 /**
- * (Optional) Invalidate all sessions for a user (e.g., on password change).
- * Keep here for completeness; requires an index on sessions.userId.
+ * Revoke all sessions for a user (useful after password reset).
+ * Note: ensure sessions.userId is indexed for performance on large tables.
  */
 export async function revokeAllUserSessions(userId: number) {
-  await db.delete(sessions).where(eq(sessions.userId, userId))
+  try {
+    await db.delete(sessions).where(eq(sessions.userId, userId))
+  } catch {
+    // best-effort
+  }
 }

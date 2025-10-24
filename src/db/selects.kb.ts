@@ -1,5 +1,6 @@
 import { db } from './index.js'
-import { articles, categories, tags, articleTags, users } from './schema.js'
+import { articles, categories, tags, articleTags } from './schema.kb.js'
+import { users } from './schema.js'
 import { and, desc, eq, isNull } from 'drizzle-orm'
 
 export async function getArticleBySlug(slug: string) {

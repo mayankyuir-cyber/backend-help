@@ -1,30 +1,23 @@
 // backend/src/routes/kb-articles.ts
 import { Hono } from 'hono'
 import { zValidator } from '@hono/zod-validator'
-import { and, asc, desc, eq, ilike, inArray, or, sql, isNull } from 'drizzle-orm'
-import { searchSchema } from '../validators/kb.js'
+import { and, asc, count, desc, eq, ilike, inArray, isNull, or, sql } from 'drizzle-orm'
+import { searchSchema, createArticleSchema, updateArticleSchema } from '../validators/kb.js'
 import { db } from '../db/index.js'
 import { articles, categories, tags, articleTags, users, articleFeedback } from '../db/schema.js'
-import { createArticleSchema, updateArticleSchema } from '../validators/kb.js'
 import { requireAuth, requireRole, withAuthIfPresent } from '../middleware/auth.js'
-import { uniqueSlug } from '../lib/slug.js'
 import { optionalAuth } from '../middleware/optionalAuth.js'
+import { uniqueSlug } from '../lib/slug.js'
 import { sanitizeArticleHtml } from '../lib/sanitize.js'
 import { getClientIp } from '../lib/ip.js'
 
 // ---- helpers -----------------------------------------------------
-
 async function ensureArticleTagLinks(articleId: number, tagIds?: number[]) {
-  // Undefined -> do nothing (keep as-is)
   if (typeof tagIds === 'undefined') return
-
-  // Empty array -> clear all links
   if (Array.isArray(tagIds) && tagIds.length === 0) {
     await db.delete(articleTags).where(eq(articleTags.articleId, articleId))
     return
   }
-
-  // Replace with provided tags
   await db.delete(articleTags).where(eq(articleTags.articleId, articleId))
   const rows = tagIds.map((tid) => ({ articleId, tagId: tid }))
   await db.insert(articleTags).values(rows).onConflictDoNothing()
@@ -34,8 +27,12 @@ function isNumericId(idOrSlug: string) {
   return /^\d+$/.test(idOrSlug)
 }
 
-// ---- router ------------------------------------------------------
+// Small helper to sanitize optional excerpt fields uniformly
+function safeExcerpt(excerpt: string | null) {
+  return excerpt ? sanitizeArticleHtml(excerpt) : null
+}
 
+// ---- router ------------------------------------------------------
 const r = new Hono()
 
 // POST /api/kb/articles  (agent/admin)
@@ -69,7 +66,6 @@ r.post(
     }
 
     await ensureArticleTagLinks(created.id, body.tagIds)
-
     return c.json({ article: created }, 201)
   },
 )
@@ -77,23 +73,19 @@ r.post(
 // GET /api/kb/articles (list) — PUBLIC (published) + staff (drafts)
 r.get('/', withAuthIfPresent, async (c) => {
   const me = c.get('user') as { id?: number; role?: 'admin'|'agent'|'user' } | undefined
-
   const url = new URL(c.req.url)
   const page = Math.max(1, Number(url.searchParams.get('page') ?? '1'))
   const limit = Math.min(50, Math.max(1, Number(url.searchParams.get('limit') ?? '20')))
   const offset = (page - 1) * limit
-
   const categoryId = url.searchParams.get('categoryId')
   const tagsCsv = url.searchParams.get('tags')
   const tagIds = tagsCsv ? tagsCsv.split(',').map((s) => Number(s)).filter(Boolean) : []
   const search = url.searchParams.get('search')?.trim() || ''
-
   const sortBy = (url.searchParams.get('sortBy') ?? 'createdAt') as 'createdAt'|'updatedAt'|'views'
   const order = (url.searchParams.get('order') ?? 'desc') as 'asc'|'desc'
 
-  const whereClauses = []
+  const whereClauses: any[] = []
   if (!me || me.role === 'user') {
-    // public users only see published
     whereClauses.push(eq(articles.isPublished, true))
   }
   if (categoryId) {
@@ -129,11 +121,9 @@ r.get('/', withAuthIfPresent, async (c) => {
       .select({ articleId: articleTags.articleId, tagId: articleTags.tagId })
       .from(articleTags)
       .where(inArray(articleTags.tagId, tagIds))
-
     const counts = new Map<number, number>()
     tagMap.forEach(({ articleId }) => counts.set(articleId, (counts.get(articleId) ?? 0) + 1))
     const matchedIds = [...counts.entries()].filter(([_, cnt]) => cnt === tagIds.length).map(([id]) => id)
-
     if (matchedIds.length === 0) {
       return c.json({ items: [], page, limit, total: 0 })
     }
@@ -145,24 +135,31 @@ r.get('/', withAuthIfPresent, async (c) => {
   let countQuery: any = db
     .select({ total: sql<number>`COUNT(*)` })
     .from(articles)
-
   if (whereClauses.length) {
     countQuery = countQuery.where(and(...whereClauses))
   }
-
   const [totalRow] = await countQuery
 
-  const items = await base.orderBy(orderExpr).limit(limit).offset(offset)
+  const itemsRaw = await base.orderBy(orderExpr).limit(limit).offset(offset)
+
+  // 🔐 Sanitize excerpt on output
+  const items = itemsRaw.map((it: any) => ({
+    ...it,
+    excerpt: safeExcerpt(it.excerpt),
+  }))
+
   return c.json({ items, page, limit, total: Number(totalRow?.total ?? 0) })
 })
 
+// GET /api/kb/articles/search
 r.get(
   '/search',
   zValidator('query', searchSchema),
   async (c) => {
     const { query: text, categoryId, tags: tagList, page, limit } = c.req.valid('query')
     const searchTerm = `%${text}%`
-    const conditions = [eq(articles.isPublished, true)]
+    const conditions: any[] = [eq(articles.isPublished, true)]
+
     if (categoryId) conditions.push(eq(articles.categoryId, categoryId))
 
     const searchCondition = or(
@@ -170,9 +167,7 @@ r.get(
       ilike(articles.excerpt, searchTerm),
       ilike(articles.content, searchTerm),
     )
-    if (searchCondition) {
-      conditions.push(searchCondition)
-    }
+    if (searchCondition) conditions.push(searchCondition)
 
     const offset = (page - 1) * limit
 
@@ -205,13 +200,24 @@ r.get(
       }
     }
 
-    const [countRow] = await db.select({ total: sql<number>`COUNT(*)` }).from(articles).where(conditions.length ? and(...conditions) : undefined)
-    const items = await base.orderBy(desc(articles.createdAt)).limit(limit).offset(offset)
+    const [countRow] = await db
+      .select({ total: sql<number>`COUNT(*)` })
+      .from(articles)
+      .where(conditions.length ? and(...conditions) : undefined)
+
+    const itemsRaw = await base.orderBy(desc(articles.createdAt)).limit(limit).offset(offset)
+
+    // 🔐 Sanitize excerpt on output
+    const items = itemsRaw.map((it: any) => ({
+      ...it,
+      excerpt: safeExcerpt(it.excerpt),
+    }))
+
     return c.json({ items, total: Number(countRow?.total ?? 0), page, limit })
   },
 )
 
-// Popular before catch-all
+// GET /api/kb/articles/popular (before catch-all)
 r.get('/popular', async (c) => {
   const rows = await db
     .select({
@@ -229,7 +235,9 @@ r.get('/popular', async (c) => {
     .orderBy(desc(articles.views))
     .limit(10)
 
-  return c.json({ items: rows })
+  // 🔐 Sanitize excerpt on output
+  const items = rows.map(r => ({ ...r, excerpt: safeExcerpt(r.excerpt) }))
+  return c.json({ items })
 })
 
 // GET /api/kb/articles/:idOrSlug (public: published; staff: include drafts)
@@ -269,23 +277,155 @@ r.get('/:idOrSlug', optionalAuth, async (c) => {
     return c.json({ error: 'Not found' }, 404)
   }
 
-  // Increment views (best-effort)
+  // Increment views (best-effort, non-blocking)
   db.update(articles)
     .set({ views: sql`${articles.views} + 1` })
     .where(eq(articles.id, art.id))
     .execute()
     .catch(() => {})
 
+  // Fetch tags for this article
   const tagRows = await db
     .select({ id: tags.id, name: tags.name })
     .from(tags)
     .innerJoin(articleTags, eq(tags.id, articleTags.tagId))
     .where(eq(articleTags.articleId, art.id))
 
-  return c.json({ article: { ...art, tags: tagRows } })
+  // --- Feedback tallies ---
+  const helpfulResult = await db
+    .select({ value: count() })
+    .from(articleFeedback)
+    .where(and(eq(articleFeedback.articleId, art.id), eq(articleFeedback.helpful, true)))
+
+  const helpfulRaw = helpfulResult[0]?.value ?? 0
+
+  const notHelpfulResult = await db
+    .select({ value: count() })
+    .from(articleFeedback)
+    .where(and(eq(articleFeedback.articleId, art.id), eq(articleFeedback.helpful, false)))
+
+  const notHelpfulRaw = notHelpfulResult[0]?.value ?? 0
+
+  const helpfulCount = Number(helpfulRaw ?? 0)
+  const notHelpfulCount = Number(notHelpfulRaw ?? 0)
+  const totalVotes = helpfulCount + notHelpfulCount
+  const helpfulRatio = totalVotes ? helpfulCount / totalVotes : 0
+
+  // --- Related articles ---
+  const RELATED_LIMIT = 5
+  const tagIdRows = await db
+    .select({ tagId: articleTags.tagId })
+    .from(articleTags)
+    .where(eq(articleTags.articleId, art.id))
+  const tagIdList = tagIdRows.map(t => t.tagId)
+  const currentCategoryId = art.category?.id ?? null
+
+  let relatedRows: {
+    id: number
+    title: string
+    slug: string
+    categoryId: number | null
+    excerpt: string | null
+    views: number | null
+    createdAt: Date | null
+    sharedTagCount: number
+    sameCategory: number
+  }[] = []
+
+  if (tagIdList.length === 0) {
+    relatedRows = await db
+      .select({
+        id: articles.id,
+        title: articles.title,
+        slug: articles.slug,
+        categoryId: articles.categoryId,
+        excerpt: articles.excerpt,
+        views: articles.views,
+        createdAt: articles.createdAt,
+        sharedTagCount: sql<number>`0`.as('shared_tag_count'),
+        sameCategory: sql<number>`CASE WHEN ${articles.categoryId} = ${currentCategoryId} THEN 1 ELSE 0 END`.as('same_category'),
+      })
+      .from(articles)
+      .where(and(eq(articles.isPublished, true), sql`${articles.id} <> ${art.id}`))
+      .orderBy(
+        sql`CASE WHEN ${articles.categoryId} = ${currentCategoryId} THEN 1 ELSE 0 END DESC`,
+        desc(articles.views),
+        desc(articles.createdAt),
+      )
+      .limit(RELATED_LIMIT)
+  } else {
+    relatedRows = await db
+      .select({
+        id: articles.id,
+        title: articles.title,
+        slug: articles.slug,
+        categoryId: articles.categoryId,
+        excerpt: articles.excerpt,
+        views: articles.views,
+        createdAt: articles.createdAt,
+        sharedTagCount: sql<number>`COUNT(DISTINCT ${articleTags.tagId})`.as('shared_tag_count'),
+        sameCategory: sql<number>`CASE WHEN ${articles.categoryId} = ${currentCategoryId} THEN 1 ELSE 0 END`.as('same_category'),
+      })
+      .from(articles)
+      .leftJoin(
+        articleTags,
+        and(
+          eq(articleTags.articleId, articles.id),
+          inArray(articleTags.tagId, tagIdList),
+        ),
+      )
+      .where(and(eq(articles.isPublished, true), sql`${articles.id} <> ${art.id}`))
+      .groupBy(
+        articles.id,
+        articles.title,
+        articles.slug,
+        articles.categoryId,
+        articles.excerpt,
+        articles.views,
+        articles.createdAt,
+      )
+      .orderBy(
+        sql`COUNT(DISTINCT ${articleTags.tagId}) DESC`,
+        sql`CASE WHEN ${articles.categoryId} = ${currentCategoryId} THEN 1 ELSE 0 END DESC`,
+        desc(articles.views),
+        desc(articles.createdAt),
+      )
+      .limit(RELATED_LIMIT)
+  }
+
+  // 🔐 Sanitize outgoing content + excerpts everywhere
+  const sanitizedContent = sanitizeArticleHtml(art.content ?? '')
+  const sanitizedExcerpt = safeExcerpt(art.excerpt)
+
+  const related = relatedRows.map(r => ({
+    id: r.id,
+    title: r.title,
+    slug: r.slug,
+    categoryId: r.categoryId,
+    excerpt: safeExcerpt(r.excerpt),
+    views: r.views,
+    createdAt: r.createdAt ?? new Date(),
+    _score: { sharedTagCount: r.sharedTagCount, sameCategory: r.sameCategory === 1 },
+  }))
+
+  return c.json({
+    article: {
+      ...art,
+      content: sanitizedContent,
+      excerpt: sanitizedExcerpt,
+      tags: tagRows,
+      feedback: {
+        helpfulCount,
+        notHelpfulCount,
+        helpfulRatio,
+        totalVotes,
+      },
+      related,
+    },
+  })
 })
 
-// PATCH /api/kb/articles/:id   (author/admin)
+// PATCH /api/kb/articles/:id  (author/admin)
 r.patch(
   '/:id',
   requireAuth,
@@ -313,6 +453,7 @@ r.patch(
     }
 
     const newContent = body.content ? sanitizeArticleHtml(body.content) : existing.content
+
     const [updated] = await db
       .update(articles)
       .set({
@@ -331,7 +472,6 @@ r.patch(
     }
 
     await ensureArticleTagLinks(id, body.tagIds)
-
     return c.json({ article: updated })
   },
 )
@@ -383,20 +523,14 @@ r.post('/:id/feedback', withAuthIfPresent, async (c) => {
   const me = c.get('user') as { id?: number } | undefined
   const ip = getClientIp(c) ?? null
 
-  // Today window (UTC)
   const todayStart = sql`date_trunc('day', now())`
   const todayEnd   = sql`date_trunc('day', now()) + interval '1 day'`
 
-  // Correct identity predicate:
-  // - if logged-in:   match same userId
-  // - if anonymous:   user_id IS NULL AND ip = <ip>
-  // - if no ip:       predicate = false (won't match anything)
   const identityPredicate =
     me?.id
       ? eq(articleFeedback.userId, me.id)
       : (ip ? and(isNull(articleFeedback.userId), eq(articleFeedback.ip, ip)) : sql`false`)
 
-  // Best-effort pre-check (still raceable)
   const existing = await db
     .select({ id: articleFeedback.id })
     .from(articleFeedback)
@@ -411,7 +545,6 @@ r.post('/:id/feedback', withAuthIfPresent, async (c) => {
     return c.json({ ok: false, message: 'You already voted today.' }, 200)
   }
 
-  // Prepare values (conditionally include ip)
   const values: any = {
     articleId: id,
     userId: me?.id ?? null,
@@ -424,11 +557,9 @@ r.post('/:id/feedback', withAuthIfPresent, async (c) => {
   } catch (e: any) {
     const code = e?.code || e?.sourceError?.code || e?.cause?.code
     if (code === '23505') {
-      // Partial unique index collided (race) -> treat as already-voted
       return c.json({ ok: false, message: 'You already voted today.' }, 200)
     }
     if (code === '42703' && 'ip' in values) {
-      // Column "ip" missing in DB, retry without ip
       try {
         await db.insert(articleFeedback).values({
           articleId: id,
@@ -449,7 +580,6 @@ r.post('/:id/feedback', withAuthIfPresent, async (c) => {
     }
   }
 
-  // Aggregate counts
   const [agg] = await db
     .select({
       yes: sql<number>`SUM(CASE WHEN ${articleFeedback.helpful} = TRUE THEN 1 ELSE 0 END)`,
@@ -468,9 +598,7 @@ r.post('/:id/feedback', withAuthIfPresent, async (c) => {
   })
 })
 
-/** GET /api/kb/articles/:id/feedback/status
- *  Returns if the current user/IP has voted today, and the next reset time.
- */
+/** GET /api/kb/articles/:id/feedback/status */
 r.get('/:id/feedback/status', withAuthIfPresent, async (c) => {
   const id = Number(c.req.param('id'))
   if (!Number.isFinite(id)) return c.json({ error: 'Invalid id' }, 400)
@@ -496,7 +624,6 @@ r.get('/:id/feedback/status', withAuthIfPresent, async (c) => {
     ))
     .limit(1)
 
-  // Next UTC midnight
   const now = new Date()
   const resetAt = new Date(Date.UTC(
     now.getUTCFullYear(),

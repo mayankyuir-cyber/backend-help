@@ -22,7 +22,9 @@
     "noEmit": false,
 
     /* Node types for backend runtime */
-    "types": ["node"]
+    // "types": ["node"],
+    "types": ["bun-types"]
+
   },
   "include": ["src", "drizzle.config.ts"],
   "exclude": ["node_modules", "dist"]
